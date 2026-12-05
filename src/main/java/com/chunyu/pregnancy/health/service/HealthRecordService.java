@@ -16,7 +16,7 @@ import org.springframework.transaction.annotation.Transactional;
 /** 云档案业务层：事务内完成授权、版本、归属、幂等和落库；不记录健康正文日志。 */
 @Service
 public class HealthRecordService {
-  private static final String POLICY_VERSION = "health-records-v1";
+  private static final String POLICY_VERSION = "health-records-v2";
   private static final int MAX_BODY_BYTES = 512 * 1024;
 
   private final HealthRecordStore store;
@@ -39,15 +39,22 @@ public class HealthRecordService {
     return new BizException(409, "REVISION_CONFLICT", "档案已被其他设备更新，请刷新后重试");
   }
 
+  private boolean hasCurrentConsent(long userId) {
+    return store.consentAccepted(userId)
+        && POLICY_VERSION.equals(store.policyVersion(userId));
+  }
+
+  private void requireReadConsent(long userId) {
+    if (!hasCurrentConsent(userId)) throw forbidden();
+  }
+
   private void requireWriteConsent(long userId) {
-    if (!store.consentAccepted(userId)) {
-      throw forbidden();
-    }
+    requireReadConsent(userId);
   }
 
   @Transactional(readOnly = true)
   public CloudDtos.ConsentResponse consent(long userId) {
-    boolean accepted = store.consentAccepted(userId);
+    boolean accepted = hasCurrentConsent(userId);
     return new CloudDtos.ConsentResponse(accepted, accepted ? POLICY_VERSION : "");
   }
 
@@ -60,6 +67,7 @@ public class HealthRecordService {
 
   @Transactional(readOnly = true)
   public CloudDtos.ListResponse list(long userId, int offset, int limit) {
+    requireReadConsent(userId);
     if (offset < 0 || limit < 1 || limit > 20) {
       throw new BizException(422, "VALIDATION_FAILED", "分页参数无效");
     }
@@ -73,6 +81,7 @@ public class HealthRecordService {
 
   @Transactional(readOnly = true)
   public CloudDtos.HealthRecord get(long userId, String id) {
+    requireReadConsent(userId);
     CloudDtos.HealthRecord record = store.find(userId, id);
     if (record == null) {
       throw missing();

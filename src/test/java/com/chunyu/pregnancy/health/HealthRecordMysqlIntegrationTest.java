@@ -80,9 +80,13 @@ class HealthRecordMysqlIntegrationTest {
     mvc.perform(post("/api/v1/health-records").header("Authorization", alice)
             .contentType(MediaType.APPLICATION_JSON).content(saveJson(op, 0, profile)))
         .andExpect(status().isForbidden()).andExpect(header().string("Cache-Control", "no-store"));
+    mvc.perform(get("/api/v1/health-records").header("Authorization", alice))
+        .andExpect(status().isForbidden()).andExpect(header().string("Cache-Control", "no-store"));
+    mvc.perform(get("/api/v1/health-records/" + OWNER).header("Authorization", alice))
+        .andExpect(status().isForbidden()).andExpect(header().string("Cache-Control", "no-store"));
     mvc.perform(post("/api/v1/health-records/consent").header("Authorization", alice)
             .contentType(MediaType.APPLICATION_JSON)
-            .content("{\"accepted\":true,\"policyVersion\":\"health-records-v1\"}"))
+            .content("{\"accepted\":true,\"policyVersion\":\"health-records-v2\"}"))
         .andExpect(status().isOk()).andExpect(jsonPath("$.data.accepted").value(true))
         .andExpect(header().string("Cache-Control", "no-store"));
 
@@ -108,7 +112,7 @@ class HealthRecordMysqlIntegrationTest {
     // 第二账号无法读取、导出、覆盖或删除第一账号资源。
     mvc.perform(post("/api/v1/health-records/consent").header("Authorization", bob)
             .contentType(MediaType.APPLICATION_JSON)
-            .content("{\"accepted\":true,\"policyVersion\":\"health-records-v1\"}"))
+            .content("{\"accepted\":true,\"policyVersion\":\"health-records-v2\"}"))
         .andExpect(status().isOk());
     mvc.perform(get("/api/v1/health-records/" + OWNER).header("Authorization", bob))
         .andExpect(status().isNotFound());
@@ -261,7 +265,7 @@ class HealthRecordMysqlIntegrationTest {
   private void consent(String bearer) throws Exception {
     mvc.perform(post("/api/v1/health-records/consent").header("Authorization", bearer)
             .contentType(MediaType.APPLICATION_JSON)
-            .content("{\"accepted\":true,\"policyVersion\":\"health-records-v1\"}"))
+            .content("{\"accepted\":true,\"policyVersion\":\"health-records-v2\"}"))
         .andExpect(status().isOk());
   }
 

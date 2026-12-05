@@ -38,7 +38,7 @@ public final class RecordValidator {
           "gestationalAgeDays");
   private static final Set<String> APPOINTMENT_STATUSES =
       set("planned", "booked", "completed", "skipped");
-  private static final String POLICY_VERSION = "health-records-v1";
+  private static final String POLICY_VERSION = "health-records-v2";
 
   private RecordValidator() {}
 
