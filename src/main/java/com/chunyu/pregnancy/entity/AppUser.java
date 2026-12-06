@@ -21,6 +21,7 @@ public class AppUser {
 
   private String appId;
   private String subjectHash;
+  private String unionIdHash;
   private String accountStatus;
   private Long cloudDataEpoch;
   private Instant createdAt;

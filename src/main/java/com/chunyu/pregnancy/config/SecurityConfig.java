@@ -85,7 +85,13 @@ public class SecurityConfig {
         .antMatchers(
             org.springframework.http.HttpMethod.POST,
             "/api/v1/auth/wx-login",
-            "/api/v1/auth/refresh")
+            "/api/v1/auth/refresh",
+            "/api/v1/auth/wechat-web/qr",
+            "/api/v1/auth/wechat-web/mobile",
+            "/api/v1/auth/wechat-web/qr/status",
+            "/api/v1/auth/wechat-web/qr/cancel")
+        .permitAll()
+        .antMatchers(org.springframework.http.HttpMethod.GET, "/api/v1/auth/wechat-web/callback")
         .permitAll();
     // 文档仅在local开放；生产关闭页面及JSON，避免部署时意外暴露文档调试入口。
     if (environment.acceptsProfiles(Profiles.of("local"))) {

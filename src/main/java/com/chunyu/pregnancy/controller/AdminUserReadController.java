@@ -3,6 +3,7 @@ package com.chunyu.pregnancy.controller;
 import com.chunyu.pregnancy.common.exception.BizException;
 import com.chunyu.pregnancy.common.result.ApiResponse;
 import com.chunyu.pregnancy.service.AdminUserReadService;
+import com.chunyu.pregnancy.health.dto.CloudDtos;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Map;
@@ -57,6 +58,19 @@ public class AdminUserReadController {
       @PathVariable String uuid) {
     require(supplied);
     return ApiResponse.ok(service.detail(uuid));
+  }
+
+  @GetMapping("/users/{uuid}/health-records")
+  public ApiResponse<Object> healthRecords(
+      @RequestHeader(value = "X-Admin-Read-Key", required = false) String supplied,
+      @PathVariable String uuid,
+      @RequestParam(defaultValue = "0") int offset,
+      @RequestParam(defaultValue = "20") int limit,
+      javax.servlet.http.HttpServletResponse response) {
+    require(supplied);
+    response.setHeader("Cache-Control", "no-store");
+    response.setHeader("Pragma", "no-cache");
+    return ApiResponse.ok(service.healthRecords(uuid, offset, limit));
   }
 
   @GetMapping("/user-stats")

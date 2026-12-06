@@ -64,10 +64,12 @@ class HealthRecordMysqlIntegrationTest {
     jdbc.update("DELETE FROM health_record_consent");
     jdbc.update("DELETE FROM auth_session");
     jdbc.update("DELETE FROM app_user");
-    org.mockito.Mockito.when(wechat.exchangeOpenId("alice-code"))
-        .thenReturn("synthetic-alice-not-a-real-account");
-    org.mockito.Mockito.when(wechat.exchangeOpenId("bob-code"))
-        .thenReturn("synthetic-bob-not-a-real-account");
+    org.mockito.Mockito.when(wechat.exchangeMiniIdentity("alice-code"))
+        .thenReturn(new com.chunyu.pregnancy.integration.wechat.WechatIdentity(
+            "synthetic-alice-not-a-real-account", null));
+    org.mockito.Mockito.when(wechat.exchangeMiniIdentity("bob-code"))
+        .thenReturn(new com.chunyu.pregnancy.integration.wechat.WechatIdentity(
+            "synthetic-bob-not-a-real-account", null));
   }
 
   @Test
@@ -129,6 +131,37 @@ class HealthRecordMysqlIntegrationTest {
     mvc.perform(get("/api/v1/health-records").param("offset", "0").param("limit", "21")
             .header("Authorization", alice))
         .andExpect(status().isUnprocessableEntity());
+  }
+
+  @Test
+  void internalAdminReadRequiresSecretScopesToUserAndDisablesCaching() throws Exception {
+    String alice = bearer("alice-code", "alice-installation");
+    consent(alice);
+    performSave(alice, saveJson(UUID.randomUUID().toString(), 0, profileJson(OWNER)));
+    String aliceUuid = jdbc.queryForObject(
+        "SELECT public_uuid FROM app_user WHERE subject_hash=?",
+        String.class,
+        com.chunyu.pregnancy.common.util.DigestUtils.sha256(
+            "test-app-id:synthetic-alice-not-a-real-account"));
+
+    mvc.perform(get("/internal/admin/users/" + aliceUuid + "/health-records"))
+        .andExpect(status().isForbidden());
+    mvc.perform(get("/internal/admin/users/" + aliceUuid + "/health-records")
+            .header("X-Admin-Read-Key", "integration-internal-read-only-secret-32-bytes"))
+        .andExpect(status().isOk())
+        .andExpect(header().string("Cache-Control", "no-store"))
+        .andExpect(jsonPath("$.data.items.length()").value(1))
+        .andExpect(jsonPath("$.data.items[0].id").value(OWNER));
+    String bob = bearer("bob-code", "bob-installation");
+    String bobUuid = jdbc.queryForObject(
+        "SELECT public_uuid FROM app_user WHERE subject_hash=?",
+        String.class,
+        com.chunyu.pregnancy.common.util.DigestUtils.sha256(
+            "test-app-id:synthetic-bob-not-a-real-account"));
+    mvc.perform(get("/internal/admin/users/" + bobUuid + "/health-records")
+            .header("X-Admin-Read-Key", "integration-internal-read-only-secret-32-bytes"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.data.items.length()").value(0));
   }
 
   @Test

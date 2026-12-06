@@ -79,6 +79,18 @@ public class HealthRecordService {
     return new CloudDtos.ListResponse(items, hasMore);
   }
 
+  /** 仅供已通过内部后台专用凭据的只读服务调用；不依赖用户会话授权状态。 */
+  @Transactional(readOnly = true)
+  public CloudDtos.ListResponse adminList(long userId, int offset, int limit) {
+    if (offset < 0 || limit < 1 || limit > 20) {
+      throw new BizException(422, "VALIDATION_FAILED", "分页参数无效");
+    }
+    List<CloudDtos.HealthRecord> items = store.list(userId, offset, limit + 1);
+    boolean hasMore = items.size() > limit;
+    if (hasMore) items = items.subList(0, limit);
+    return new CloudDtos.ListResponse(items, hasMore);
+  }
+
   @Transactional(readOnly = true)
   public CloudDtos.HealthRecord get(long userId, String id) {
     requireReadConsent(userId);

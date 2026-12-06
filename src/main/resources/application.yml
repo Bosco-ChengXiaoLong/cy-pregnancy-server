@@ -62,6 +62,12 @@ app:
   wechat:
     app-id: ${WX_APP_ID:}
     secret: ${WX_APP_SECRET:}
+    web:
+      app-id: ${WX_WEB_APP_ID:}
+      secret: ${WX_WEB_APP_SECRET:}
+      callback-url: ${WX_WEB_CALLBACK_URL:}
+      return-url: ${WX_WEB_RETURN_URL:}
+      transaction-seconds: ${WX_WEB_TRANSACTION_SECONDS:300}
 springdoc:
   api-docs:
     enabled: false

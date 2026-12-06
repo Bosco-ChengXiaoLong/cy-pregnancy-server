@@ -58,17 +58,24 @@ public class WxJavaWechatGateway implements WechatGateway {
   }
 
   @Override
-  // 这里只对接微信 SDK 并转换外部错误；账号创建和本系统会话由 AuthServiceImpl 处理。
   public String exchangeOpenId(String code) {
+    return exchangeMiniIdentity(code).getOpenId();
+  }
+
+  @Override
+  // Only the verified WeChat session response supplies OpenID and optional shared UnionID.
+  public com.chunyu.pregnancy.integration.wechat.WechatIdentity exchangeMiniIdentity(String code) {
     if (!properties.isConfigured()) {
       throw new BizException(503, "WECHAT_NOT_CONFIGURED", "微信登录尚未配置");
     }
     try {
-      String openId = service.getUserService().getSessionInfo(code).getOpenid();
-      if (!StringUtils.hasText(openId)) {
+      cn.binarywang.wx.miniapp.bean.WxMaJscode2SessionResult result =
+          service.getUserService().getSessionInfo(code);
+      if (result == null || !StringUtils.hasText(result.getOpenid())) {
         throw new BizException(502, "WECHAT_RESPONSE_INVALID", "微信登录响应无效");
       }
-      return openId;
+      return new com.chunyu.pregnancy.integration.wechat.WechatIdentity(
+          result.getOpenid(), result.getUnionid());
     } catch (WxErrorException ex) {
       int codeValue = ex.getError().getErrorCode();
       if (codeValue == 40029 || codeValue == 40163 || codeValue == 40226) {

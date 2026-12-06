@@ -39,6 +39,10 @@ import org.springframework.test.web.servlet.MockMvc;
       "app.jwt.secret=integration-test-only-secret-with-at-least-32-bytes",
       "app.wechat.app-id=test-app-id",
       "app.wechat.secret=test-secret",
+      "app.wechat.web.app-id=test-web-app-id",
+      "app.wechat.web.secret=test-web-secret",
+      "app.wechat.web.callback-url=https://example.invalid/api/v1/auth/wechat-web/callback",
+      "app.wechat.web.return-url=https://example.invalid/",
       "ADMIN_READ_KEY=integration-internal-read-only-secret-32-bytes"
     })
 @AutoConfigureMockMvc
@@ -175,13 +179,159 @@ class AuthMysqlIntegrationTest {
         .andExpect(jsonPath("$.data.trend.length()").value(7));
   }
 
+  @Test
+  void webQrTransactionIsBoundToBrowserExpiresAndConsumesStateOnce() throws Exception {
+    String body =
+        mvc.perform(post("/api/v1/auth/wechat-web/qr"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.transactionId").isString())
+            .andExpect(jsonPath("$.data.pollToken").isString())
+            .andExpect(jsonPath("$.data.qrUrl").value(org.hamcrest.Matchers.containsString("snsapi_login")))
+            .andReturn().getResponse().getContentAsString();
+    com.fasterxml.jackson.databind.JsonNode data = json.readTree(body).path("data");
+    String transactionId = data.path("transactionId").asText();
+    String pollToken = data.path("pollToken").asText();
+    String qrUrl = data.path("qrUrl").asText();
+    String state = java.net.URLDecoder.decode(
+        org.springframework.web.util.UriComponentsBuilder.fromUriString(qrUrl).build().getQueryParams().getFirst("state"),
+        java.nio.charset.StandardCharsets.UTF_8.name());
+    mvc.perform(post("/api/v1/auth/wechat-web/qr/status").contentType("application/json")
+            .content(json.writeValueAsString(new WebLoginTransactionRequestBody(transactionId, pollToken))))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.data.status").value("WAITING"));
+    assertThat(webLoginTransactions.claimCallback(state)).isEqualTo(transactionId);
+    assertThatThrownBy(() -> webLoginTransactions.claimCallback(state))
+        .isInstanceOf(BizException.class).satisfies(ex -> assertThat(((BizException) ex).getStatus()).isEqualTo(401));
+    mvc.perform(post("/api/v1/auth/wechat-web/qr/cancel").contentType("application/json")
+            .content(json.writeValueAsString(new WebLoginTransactionRequestBody(transactionId, pollToken))))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.data.cancelled").value(false));
+
+    String cancellable =
+        mvc.perform(post("/api/v1/auth/wechat-web/qr")).andReturn().getResponse().getContentAsString();
+    com.fasterxml.jackson.databind.JsonNode pending = json.readTree(cancellable).path("data");
+    String cancelBody = json.writeValueAsString(
+        new WebLoginTransactionRequestBody(pending.path("transactionId").asText(), pending.path("pollToken").asText()));
+    mvc.perform(post("/api/v1/auth/wechat-web/qr/cancel").contentType("application/json").content(cancelBody))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.data.cancelled").value(true));
+    mvc.perform(post("/api/v1/auth/wechat-web/qr/status").contentType("application/json").content(cancelBody))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.data.status").value("CANCELLED"));
+  }
+
+  @Test
+  void mobileWebAuthorizationCallbackReturnsTokensOnlyFromOnePoll() throws Exception {
+    data(login());
+    mvc.perform(post("/api/v1/auth/wechat-web/mobile")
+            .contentType("application/json").content("{\"returnPath\":\"//attacker.invalid/\"}"))
+        .andExpect(status().isBadRequest());
+    String response = mvc.perform(post("/api/v1/auth/wechat-web/mobile")
+            .contentType("application/json")
+            .content("{\"returnPath\":\"/pages/mine/account?tab=privacy#/records\"}"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.data.authorizationUrl").value(org.hamcrest.Matchers.containsString("snsapi_userinfo")))
+        .andReturn().getResponse().getContentAsString();
+    com.fasterxml.jackson.databind.JsonNode tx = json.readTree(response).path("data");
+    String state = org.springframework.web.util.UriComponentsBuilder.fromUriString(tx.path("authorizationUrl").asText())
+        .build().getQueryParams().getFirst("state");
+    mvc.perform(get("/api/v1/auth/wechat-web/callback").param("code", "web-code").param("state", state))
+        .andExpect(status().isFound())
+        .andExpect(header().string("Location", org.hamcrest.Matchers.containsString(
+            "/pages/mine/account?tab=privacy&wechatLogin=complete#/records")));
+    String pollBody = json.writeValueAsString(new WebLoginTransactionRequestBody(
+        tx.path("transactionId").asText(), tx.path("pollToken").asText()));
+    String poll = mvc.perform(post("/api/v1/auth/wechat-web/qr/status")
+            .contentType("application/json").content(pollBody))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.data.status").value("READY"))
+        .andExpect(jsonPath("$.data.tokens.accessToken").isString())
+        .andReturn().getResponse().getContentAsString();
+    assertThat(poll).doesNotContain("test-web-openid", "test-shared-union-id");
+    mvc.perform(post("/api/v1/auth/wechat-web/qr/status")
+            .contentType("application/json").content(pollBody))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.data.status").value("CONSUMED"))
+        .andExpect(jsonPath("$.data.tokens").doesNotExist());
+
+    String cancelled = mvc.perform(post("/api/v1/auth/wechat-web/mobile")
+            .contentType("application/json")
+            .content("{\"returnPath\":\"/?mode=web#/pages/index/index\"}"))
+        .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+    com.fasterxml.jackson.databind.JsonNode cancelledTx = json.readTree(cancelled).path("data");
+    String cancelledState = org.springframework.web.util.UriComponentsBuilder
+        .fromUriString(cancelledTx.path("authorizationUrl").asText())
+        .build().getQueryParams().getFirst("state");
+    mvc.perform(get("/api/v1/auth/wechat-web/callback")
+            .param("error", "access_denied").param("state", cancelledState))
+        .andExpect(status().isFound())
+        .andExpect(header().string("Location", org.hamcrest.Matchers.containsString(
+            "/?mode=web&wechatLogin=cancelled#/pages/index/index")));
+  }
+
+  @Test
+  void authenticatedUserCanExplicitlyBindAWebIdentityWithoutSharedUnionId() throws Exception {
+    String bearer = "Bearer " + data(login()).get("accessToken");
+    when(webWechat.exchange("bind-code"))
+        .thenReturn(new com.chunyu.pregnancy.integration.wechat.WechatIdentity("verified-web-openid", null));
+    String raw = mvc.perform(post("/api/v1/auth/wechat-web/bind")
+            .header("Authorization", bearer)
+            .contentType("application/json")
+            .content("{\"mobile\":false}"))
+        .andExpect(status().isOk())
+        .andReturn().getResponse().getContentAsString();
+    com.fasterxml.jackson.databind.JsonNode tx = json.readTree(raw).path("data");
+    String state = org.springframework.web.util.UriComponentsBuilder.fromUriString(tx.path("qrUrl").asText())
+        .build().getQueryParams().getFirst("state");
+    mvc.perform(get("/api/v1/auth/wechat-web/callback").param("code", "bind-code").param("state", state))
+        .andExpect(status().isFound())
+        .andExpect(header().string("Location", org.hamcrest.Matchers.containsString("wechatLogin=bound")));
+    String poll = json.writeValueAsString(new WebLoginTransactionRequestBody(
+        tx.path("transactionId").asText(), tx.path("pollToken").asText()));
+    mvc.perform(post("/api/v1/auth/wechat-web/qr/status").contentType("application/json").content(poll))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.data.status").value("BOUND"));
+    assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM wechat_web_identity", Integer.class)).isEqualTo(1);
+  }
+
+  @Test
+  void bindingCannotMoveAUnionIdentityBetweenAccountsOrAcceptClientOwnerIds() throws Exception {
+    String bearer = "Bearer " + data(login()).get("accessToken");
+    jdbc.update("INSERT INTO app_user(app_id,subject_hash,union_id_hash,public_uuid,account_status,cloud_data_epoch,created_at) VALUES(?,?,?,?,?,1,UTC_TIMESTAMP(6))",
+        "test-app-id", "another-openid-hash", com.chunyu.pregnancy.common.util.DigestUtils.sha256("union:other-union-id"), UUID.randomUUID().toString(), "active");
+    when(webWechat.exchange("conflict-code"))
+        .thenReturn(new com.chunyu.pregnancy.integration.wechat.WechatIdentity("conflict-openid", "other-union-id"));
+    String txRaw = mvc.perform(post("/api/v1/auth/wechat-web/bind")
+            .header("Authorization", bearer).contentType("application/json").content("{\"mobile\":false}"))
+        .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+    com.fasterxml.jackson.databind.JsonNode tx = json.readTree(txRaw).path("data");
+    String state = org.springframework.web.util.UriComponentsBuilder.fromUriString(tx.path("qrUrl").asText())
+        .build().getQueryParams().getFirst("state");
+    mvc.perform(get("/api/v1/auth/wechat-web/callback").param("code", "conflict-code").param("state", state))
+        .andExpect(status().isFound());
+    String poll = json.writeValueAsString(new WebLoginTransactionRequestBody(
+        tx.path("transactionId").asText(), tx.path("pollToken").asText()));
+    mvc.perform(post("/api/v1/auth/wechat-web/qr/status").contentType("application/json").content(poll))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.data.status").value("FAILED"));
+    assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM wechat_web_identity", Integer.class)).isZero();
+    mvc.perform(post("/api/v1/auth/wechat-web/bind").header("Authorization", bearer)
+            .contentType("application/json").content("{\"mobile\":false,\"userId\":999}"))
+        .andExpect(status().isBadRequest());
+  }
+
+  private static class WebLoginTransactionRequestBody {
+    public final String transactionId;
+    public final String pollToken;
+    WebLoginTransactionRequestBody(String transactionId, String pollToken) {
+      this.transactionId = transactionId;
+      this.pollToken = pollToken;
+    }
+  }
+
   @Autowired MockMvc mvc;
   @Autowired JdbcTemplate jdbc;
   @Autowired ObjectMapper json;
   @Autowired AuthService auth;
+  @Autowired com.chunyu.pregnancy.service.WechatWebLoginTransactionService webLoginTransactions;
   @Autowired TokenService tokens;
   @Autowired LoginRateLimiter limiter;
   @MockBean WechatGateway wechat;
+  @MockBean com.chunyu.pregnancy.integration.wechat.WechatWebClient webWechat;
 
   @BeforeEach
   void resetOwnedTestDatabase() {
@@ -189,8 +339,15 @@ class AuthMysqlIntegrationTest {
         .isEqualTo("cy_pregnancy_auth_test");
     jdbc.update("DELETE FROM refresh_token_history");
     jdbc.update("DELETE FROM auth_session");
+    jdbc.update("DELETE FROM wechat_web_identity");
     jdbc.update("DELETE FROM app_user");
     when(wechat.exchangeOpenId(anyString())).thenReturn("test-openid-not-a-real-account");
+    when(wechat.exchangeMiniIdentity(anyString()))
+        .thenReturn(new com.chunyu.pregnancy.integration.wechat.WechatIdentity(
+            "test-openid-not-a-real-account", "test-shared-union-id"));
+    when(webWechat.exchange(anyString()))
+        .thenReturn(new com.chunyu.pregnancy.integration.wechat.WechatIdentity(
+            "test-web-openid", "test-shared-union-id"));
   }
 
   private Map<String, Object> login() throws Exception {
@@ -315,7 +472,7 @@ class AuthMysqlIntegrationTest {
 
   @Test
   void invalidWechatCodeDoesNotCreateUser() throws Exception {
-    when(wechat.exchangeOpenId(anyString()))
+    when(wechat.exchangeMiniIdentity("bad"))
         .thenThrow(new BizException(401, "WX_CODE_INVALID", "登录凭证无效"));
     mvc.perform(
             post("/api/v1/auth/wx-login")

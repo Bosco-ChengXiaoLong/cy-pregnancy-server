@@ -5,6 +5,7 @@ import com.chunyu.pregnancy.entity.AppUser;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
+import org.apache.ibatis.annotations.Update;
 
 /** MyBatis-Plus负责普通CRUD；并发创建使用MySQL唯一键和upsert，避免重复用户。 */
 public interface AppUserMapper extends BaseMapper<AppUser> {
@@ -26,6 +27,19 @@ public interface AppUserMapper extends BaseMapper<AppUser> {
   // 声明查询 SQL；#{参数} 使用参数绑定，不把外部输入直接拼成 SQL 结构。
   @Select("SELECT * FROM app_user WHERE app_id=#{appId} AND subject_hash=#{subjectHash}")
   AppUser findIdentity(@Param("appId") String appId, @Param("subjectHash") String subjectHash);
+
+  @Select("SELECT * FROM app_user WHERE union_id_hash=#{unionIdHash}")
+  AppUser findByUnionIdHash(@Param("unionIdHash") String unionIdHash);
+
+  @Update("UPDATE app_user SET union_id_hash=#{unionIdHash} WHERE id=#{userId} AND (union_id_hash IS NULL OR union_id_hash=#{unionIdHash})")
+  int bindUnionIdHash(@Param("userId") Long userId, @Param("unionIdHash") String unionIdHash);
+
+  @Select("SELECT user_id FROM wechat_web_identity WHERE app_id=#{appId} AND subject_hash=#{subjectHash}")
+  Long findWebIdentity(@Param("appId") String appId, @Param("subjectHash") String subjectHash);
+
+  @Insert("INSERT IGNORE INTO wechat_web_identity(app_id,subject_hash,union_id_hash,user_id,created_at) VALUES(#{appId},#{subjectHash},#{unionIdHash},#{userId},UTC_TIMESTAMP(6))")
+  int insertWebIdentity(@Param("appId") String appId, @Param("subjectHash") String subjectHash,
+      @Param("unionIdHash") String unionIdHash, @Param("userId") Long userId);
 
   @Select("SELECT avatar_jpeg IS NOT NULL FROM app_user WHERE id=#{id}")
   boolean hasAvatar(@Param("id") Long id);

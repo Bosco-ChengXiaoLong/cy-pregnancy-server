@@ -53,6 +53,13 @@ public class AdminUserReadMapper {
     return normalize(db.queryForList(select + "WHERE u.public_uuid=?", uuid));
   }
 
+  public Long userId(String uuid) {
+    List<Long> ids = db.query(
+        "SELECT id FROM app_user WHERE public_uuid=?",
+        (rs, rowNum) -> rs.getLong(1), uuid);
+    return ids.isEmpty() ? null : ids.get(0);
+  }
+
   public long count() {
     return db.queryForObject("SELECT COUNT(*) FROM app_user", Long.class);
   }

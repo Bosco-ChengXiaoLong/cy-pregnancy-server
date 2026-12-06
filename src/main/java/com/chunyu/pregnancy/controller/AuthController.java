@@ -11,6 +11,7 @@ import com.chunyu.pregnancy.common.result.ApiResponse;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import java.util.Map;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.bind.annotation.*;
@@ -25,10 +26,111 @@ import org.springframework.web.bind.annotation.*;
 public class AuthController {
     private final AuthService auth;
     private final LoginRateLimiter rateLimiter;
+    private final com.chunyu.pregnancy.service.WechatWebLoginTransactionService webLoginTransactions;
     // 单一构造器由 Spring 自动注入依赖；final 字段表明这些依赖在构造后不再替换。
-    public AuthController(AuthService auth, LoginRateLimiter rateLimiter) {
+    public AuthController(
+        AuthService auth,
+        LoginRateLimiter rateLimiter,
+        com.chunyu.pregnancy.service.WechatWebLoginTransactionService webLoginTransactions) {
         this.auth = auth;
         this.rateLimiter = rateLimiter;
+        this.webLoginTransactions = webLoginTransactions;
+    }
+
+    @PostMapping("/auth/wechat-web/qr")
+    @Operation(summary = "创建短时微信扫码登录事务")
+    public ApiResponse<WebLoginTransactionResponse> createWebLogin(
+        HttpServletRequest request) {
+        rateLimiter.check("web-qr-create", request.getRemoteAddr());
+        return ApiResponse.ok(webLoginTransactions.create());
+    }
+
+    @PostMapping("/auth/wechat-web/mobile")
+    @Operation(summary = "创建微信内网页授权登录事务")
+    public ApiResponse<WebLoginTransactionResponse> createMobileWebLogin(
+        @RequestBody(required = false) WebLoginRequest body,
+        HttpServletRequest request) {
+        rateLimiter.check("web-mobile-create", request.getRemoteAddr());
+        return ApiResponse.ok(webLoginTransactions.createMobile(
+            body == null ? null : body.returnPath));
+    }
+
+    @PostMapping("/auth/wechat-web/bind")
+    @SecurityRequirement(name = "bearerAuth")
+    @Operation(summary = "为当前已登录账号创建经微信验证的身份绑定事务")
+    public ApiResponse<WebLoginTransactionResponse> bindWebIdentity(
+        @AuthenticationPrincipal Jwt jwt,
+        @RequestBody WebIdentityBindingRequest body,
+        HttpServletRequest request) {
+        rateLimiter.check("web-bind-create", request.getRemoteAddr());
+        return ApiResponse.ok(webLoginTransactions.createBinding(
+            body.mobile, Long.valueOf(jwt.getSubject()), body.returnPath));
+    }
+
+    @GetMapping("/auth/wechat-web/callback")
+    @Operation(summary = "处理微信网站应用 OAuth 回调；不在 URL 返回业务令牌")
+    public void webLoginCallback(
+        @RequestParam(required = false) String code,
+        @RequestParam(required = false) String state,
+        @RequestParam(required = false) String error,
+        HttpServletRequest request,
+        javax.servlet.http.HttpServletResponse response) throws java.io.IOException {
+        rateLimiter.check("web-callback", request.getRemoteAddr());
+        String result = "failed";
+        String transactionId = null;
+        try {
+            transactionId = webLoginTransactions.claimCallback(state);
+            if (!org.springframework.util.StringUtils.hasText(code) ||
+                org.springframework.util.StringUtils.hasText(error)) {
+                webLoginTransactions.failCallback(transactionId);
+                result = "cancelled";
+            } else {
+                Long ownerUserId = webLoginTransactions.bindingOwner(transactionId);
+                if (ownerUserId != null) {
+                    auth.bindWebIdentity(ownerUserId, code);
+                    webLoginTransactions.completeBinding(transactionId);
+                    result = "bound";
+                } else {
+                    Long userId = auth.resolveWebIdentity(code);
+                    webLoginTransactions.completeCallback(transactionId, userId);
+                    result = "complete";
+                }
+            }
+        } catch (com.chunyu.pregnancy.common.exception.BizException ex) {
+            if (transactionId != null) webLoginTransactions.failCallback(transactionId);
+        }
+        response.sendRedirect(webLoginTransactions.returnUrl(transactionId, result));
+    }
+
+    @PostMapping("/auth/wechat-web/qr/status")
+    @Operation(summary = "读取扫码事务状态；凭据通过请求体提交")
+    public ApiResponse<WebLoginStatusResponse> webLoginStatus(
+        @Valid @RequestBody WebLoginTransactionRequest body, HttpServletRequest request) {
+        rateLimiter.check("web-qr-poll", request.getRemoteAddr());
+        String status = webLoginTransactions.status(body.transactionId, body.pollToken);
+        TokenResponse issued = null;
+        if ("READY".equals(status)) {
+            Long userId = webLoginTransactions.claimReadyUser(body.transactionId, body.pollToken);
+            if (userId != null) {
+                issued = auth.issueWebSession(userId);
+            } else {
+                status = webLoginTransactions.status(body.transactionId, body.pollToken);
+            }
+        } else if ("BOUND".equals(status)) {
+            if (!webLoginTransactions.consumeBound(body.transactionId, body.pollToken))
+                status = webLoginTransactions.status(body.transactionId, body.pollToken);
+        }
+        return ApiResponse.ok(new WebLoginStatusResponse(status, issued));
+    }
+
+    @PostMapping("/auth/wechat-web/qr/cancel")
+    @Operation(summary = "取消当前浏览器创建的扫码事务")
+    public ApiResponse<Map<String, Boolean>> cancelWebLogin(
+        @Valid @RequestBody WebLoginTransactionRequest body, HttpServletRequest request) {
+        rateLimiter.check("web-qr-cancel", request.getRemoteAddr());
+        return ApiResponse.ok(
+            java.util.Collections.singletonMap(
+                "cancelled", webLoginTransactions.cancel(body.transactionId, body.pollToken)));
     }
 
     // 将下面的方法映射为 POST 接口；请求体解析和业务处理由参数及方法体决定。

@@ -4,16 +4,20 @@ import com.chunyu.pregnancy.common.exception.BizException;
 import com.chunyu.pregnancy.common.util.DigestUtils;
 import com.chunyu.pregnancy.config.AuthProperties;
 import com.chunyu.pregnancy.config.WechatProperties;
+import com.chunyu.pregnancy.config.WechatWebProperties;
 import com.chunyu.pregnancy.dto.request.*;
 import com.chunyu.pregnancy.dto.response.*;
 import com.chunyu.pregnancy.entity.*;
 import com.chunyu.pregnancy.integration.wechat.WechatGateway;
+import com.chunyu.pregnancy.integration.wechat.WechatIdentity;
+import com.chunyu.pregnancy.integration.wechat.WechatWebClient;
 import com.chunyu.pregnancy.mapper.*;
 import com.chunyu.pregnancy.security.TokenService;
 import com.chunyu.pregnancy.service.AuthService;
 import java.time.Instant;
 import java.util.UUID;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /** 登录应用服务：控制业务顺序和事务边界。 微信网络调用放在事务外，避免等待微信时长时间占用数据库锁。 token只在事务提交成功后返回；本服务完全不读取或上传孕期健康记录。 */
@@ -23,7 +27,9 @@ public class AuthServiceImpl implements AuthService {
   private final AppUserMapper users;
   private final AuthSessionMapper sessions;
   private final WechatGateway wechat;
+  private final WechatWebClient webWechat;
   private final WechatProperties wechatProperties;
+  private final WechatWebProperties webProperties;
   private final TokenService tokens;
   private final AuthProperties authProperties;
   private final TransactionTemplate transactions;
@@ -33,43 +39,119 @@ public class AuthServiceImpl implements AuthService {
       AppUserMapper users,
       AuthSessionMapper sessions,
       WechatGateway wechat,
+      WechatWebClient webWechat,
       WechatProperties wechatProperties,
+      WechatWebProperties webProperties,
       TokenService tokens,
       AuthProperties authProperties,
       TransactionTemplate transactions) {
     this.users = users;
     this.sessions = sessions;
     this.wechat = wechat;
+    this.webWechat = webWechat;
     this.wechatProperties = wechatProperties;
+    this.webProperties = webProperties;
     this.tokens = tokens;
     this.authProperties = authProperties;
     this.transactions = transactions;
   }
 
   @Override
-  // 登录主流程：向微信确认身份 → 查找或创建用户 → 保存可撤销会话 → 返回访问与刷新令牌。
   public TokenResponse login(LoginRequest request) {
-    // 外部 HTTP 调用先完成，再进入数据库事务；微信响应慢时不会一直占用数据库事务。
-    String openId = wechat.exchangeOpenId(request.code);
-    // 单小程序首期不需要保存openid明文。未来多平台身份独立迁移，不能复用不同AppID的openid。
-    String identityHash = DigestUtils.sha256(wechatProperties.getAppId() + ":" + openId);
-    // TransactionTemplate 管理事务：回调成功后提交；未处理的运行时异常会触发回滚。
-    return transactions.execute(
-        status -> {
-          users.ensureUser(wechatProperties.getAppId(), identityHash);
-          AppUser user = users.findIdentity(wechatProperties.getAppId(), identityHash);
-          requireActive(user);
-          String refreshToken = tokens.randomRefreshToken();
-          AuthSession session = new AuthSession();
-          session.setClientUuid(UUID.randomUUID().toString());
-          session.setUserId(user.getId());
-          session.setInstallationId(request.installationId);
-          session.setRefreshTokenHash(DigestUtils.sha256(refreshToken));
-          session.setCreatedAt(Instant.now());
-          session.setExpiresAt(Instant.now().plusSeconds(authProperties.getRefreshSeconds()));
-          sessions.insert(session);
-          return tokenResponse(session, refreshToken);
-        });
+    WechatIdentity identity = wechat.exchangeMiniIdentity(request.code);
+    String openHash = openIdHash(wechatProperties.getAppId(), identity.getOpenId());
+    String unionHash = unionIdHash(identity.getUnionId());
+    return transactions.execute(status -> {
+      AppUser direct = users.findIdentity(wechatProperties.getAppId(), openHash);
+      AppUser user = unionHash == null ? null : users.findByUnionIdHash(unionHash);
+      if (direct != null && user != null && !direct.getId().equals(user.getId()))
+        throw new BizException(409, "WECHAT_IDENTITY_CONFLICT", "微信身份已关联到不同账号，请联系客服处理");
+      if (direct != null) user = direct;
+      if (user == null) {
+        users.ensureUser(wechatProperties.getAppId(), openHash);
+        user = users.findIdentity(wechatProperties.getAppId(), openHash);
+      }
+      requireActive(user);
+      if (unionHash != null && users.bindUnionIdHash(user.getId(), unionHash) != 1) {
+        AppUser existing = users.findByUnionIdHash(unionHash);
+        if (existing == null || !existing.getId().equals(user.getId()))
+          throw new BizException(409, "WECHAT_IDENTITY_CONFLICT", "微信身份已关联到不同账号，请联系客服处理");
+      }
+      return createSession(user.getId(), request.installationId);
+    });
+  }
+
+  @Override
+  public Long resolveWebIdentity(String code) {
+    WechatIdentity identity = webWechat.exchange(code);
+    String subjectHash = openIdHash(webProperties.getAppId(), identity.getOpenId());
+    String unionHash = unionIdHash(identity.getUnionId());
+    return transactions.execute(status -> {
+      Long boundUserId = users.findWebIdentity(webProperties.getAppId(), subjectHash);
+      AppUser shared = unionHash == null ? null : users.findByUnionIdHash(unionHash);
+      if (boundUserId != null && shared != null && !boundUserId.equals(shared.getId()))
+        throw new BizException(409, "WECHAT_IDENTITY_CONFLICT", "微信身份关联不一致，请联系客服处理");
+      Long userId = boundUserId != null ? boundUserId : shared == null ? null : shared.getId();
+      if (userId == null)
+        throw new BizException(409, "WECHAT_IDENTITY_BINDING_REQUIRED", "请先使用已登录设备完成微信身份绑定");
+      AppUser user = users.selectById(userId);
+      requireActive(user);
+      if (shared != null && boundUserId == null) {
+        users.insertWebIdentity(webProperties.getAppId(), subjectHash, unionHash, userId);
+        Long winner = users.findWebIdentity(webProperties.getAppId(), subjectHash);
+        if (!userId.equals(winner))
+          throw new BizException(409, "WECHAT_IDENTITY_CONFLICT", "微信身份已关联到不同账号");
+      }
+      return userId;
+    });
+  }
+
+  @Override
+  public void bindWebIdentity(Long userId, String code) {
+    WechatIdentity identity = webWechat.exchange(code);
+    String subjectHash = openIdHash(webProperties.getAppId(), identity.getOpenId());
+    String unionHash = unionIdHash(identity.getUnionId());
+    transactions.execute(status -> {
+      AppUser user = users.selectById(userId);
+      requireActive(user);
+      if (unionHash != null) {
+        AppUser shared = users.findByUnionIdHash(unionHash);
+        if (shared != null && !userId.equals(shared.getId()))
+          throw new BizException(409, "WECHAT_IDENTITY_CONFLICT", "该微信身份已关联到其他账号");
+        if (users.bindUnionIdHash(userId, unionHash) != 1) {
+          shared = users.findByUnionIdHash(unionHash);
+          if (shared == null || !userId.equals(shared.getId()))
+            throw new BizException(409, "WECHAT_IDENTITY_CONFLICT", "该微信身份已关联到其他账号");
+        }
+      }
+      users.insertWebIdentity(webProperties.getAppId(), subjectHash, unionHash, userId);
+      Long owner = users.findWebIdentity(webProperties.getAppId(), subjectHash);
+      if (!userId.equals(owner))
+        throw new BizException(409, "WECHAT_IDENTITY_CONFLICT", "该微信身份已关联到其他账号");
+      return null;
+    });
+  }
+
+  @Override
+  public TokenResponse issueWebSession(Long userId) {
+    return transactions.execute(status -> {
+      AppUser user = users.selectById(userId);
+      requireActive(user);
+      return createSession(userId, "h5-" + UUID.randomUUID().toString());
+    });
+  }
+
+  private TokenResponse createSession(Long userId, String installationId) {
+    String refreshToken = tokens.randomRefreshToken();
+    AuthSession session = new AuthSession();
+    session.setClientUuid(UUID.randomUUID().toString());
+    session.setUserId(userId);
+    session.setInstallationId(installationId);
+    session.setRefreshTokenHash(DigestUtils.sha256(refreshToken));
+    session.setCreatedAt(Instant.now());
+    session.setExpiresAt(Instant.now().plusSeconds(authProperties.getRefreshSeconds()));
+    sessions.insert(session);
+    return tokenResponse(session, refreshToken);
   }
 
   @Override
@@ -139,6 +221,14 @@ public class AuthServiceImpl implements AuthService {
         "Bearer",
         authProperties.getAccessSeconds(),
         session.getExpiresAt());
+  }
+
+  private String openIdHash(String appId, String openId) {
+    return DigestUtils.sha256(appId + ":" + openId);
+  }
+
+  private String unionIdHash(String unionId) {
+    return StringUtils.hasText(unionId) ? DigestUtils.sha256("union:" + unionId) : null;
   }
 
   private void requireActive(AppUser user) {

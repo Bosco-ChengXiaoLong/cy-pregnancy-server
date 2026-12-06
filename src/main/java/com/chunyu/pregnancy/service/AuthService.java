@@ -9,6 +9,15 @@ public interface AuthService {
     /** 使用真实微信code建立会话，不自动上传健康数据。 */
     TokenResponse login(LoginRequest request);
 
+    /** Resolve a verified web identity to an existing mini-program account. */
+    Long resolveWebIdentity(String code);
+
+    /** Bind a server-verified web identity to the currently authenticated account. */
+    void bindWebIdentity(Long userId, String code);
+
+    /** Issue one bounded H5 session for a previously resolved account. */
+    TokenResponse issueWebSession(Long userId);
+
     /** 轮换续期凭据；发现旧凭据重放时撤销对应会话。 */
     TokenResponse refresh(String refreshToken);
 

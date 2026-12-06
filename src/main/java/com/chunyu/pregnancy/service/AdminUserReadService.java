@@ -9,5 +9,7 @@ public interface AdminUserReadService {
 
   Map<String, Object> detail(String uuid);
 
+  Object healthRecords(String uuid, int offset, int limit);
+
   Map<String, Object> stats(int days);
 }

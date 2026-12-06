@@ -3,6 +3,7 @@ package com.chunyu.pregnancy.service.impl;
 import com.chunyu.pregnancy.common.exception.BizException;
 import com.chunyu.pregnancy.mapper.AdminUserReadMapper;
 import com.chunyu.pregnancy.service.AdminUserReadService;
+import com.chunyu.pregnancy.health.service.HealthRecordService;
 import java.time.*;
 import java.util.*;
 import org.springframework.stereotype.Service;
@@ -12,11 +13,13 @@ import org.springframework.stereotype.Service;
 @Service
 public class AdminUserReadServiceImpl implements AdminUserReadService {
   private final AdminUserReadMapper data;
+  private final HealthRecordService healthRecords;
   private static final ZoneId ZONE = ZoneId.of("Asia/Shanghai");
 
   // 单一构造器由 Spring 自动注入依赖；final 字段表明这些依赖在构造后不再替换。
-  public AdminUserReadServiceImpl(AdminUserReadMapper data) {
+  public AdminUserReadServiceImpl(AdminUserReadMapper data, HealthRecordService healthRecords) {
     this.data = data;
+    this.healthRecords = healthRecords;
   }
 
   public Map<String, Object> list(
@@ -55,6 +58,17 @@ public class AdminUserReadServiceImpl implements AdminUserReadService {
     if (rows.isEmpty()) throw new BizException(404, "RESOURCE_NOT_FOUND", "用户不存在");
     rows.get(0).remove("cursorId");
     return rows.get(0);
+  }
+
+  public Object healthRecords(String uuid, int offset, int limit) {
+    try {
+      UUID.fromString(uuid);
+    } catch (Exception e) {
+      throw new BizException(422, "UUID_INVALID", "用户标识无效");
+    }
+    Long userId = data.userId(uuid);
+    if (userId == null) throw new BizException(404, "RESOURCE_NOT_FOUND", "用户不存在");
+    return healthRecords.adminList(userId, offset, limit);
   }
 
   public Map<String, Object> stats(int days) {

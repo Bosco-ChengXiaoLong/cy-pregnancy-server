@@ -18,7 +18,9 @@ public class NoStoreFilter extends OncePerRequestFilter {
   protected void doFilterInternal(
       HttpServletRequest request, HttpServletResponse response, FilterChain chain)
       throws ServletException, IOException {
-    if (request.getRequestURI().startsWith("/api/v1/health-records")) {
+    if (request.getRequestURI().startsWith("/api/v1/health-records")
+        || request.getRequestURI().startsWith("/internal/admin/users/")
+            && request.getRequestURI().contains("/health-records")) {
       response.setHeader("Cache-Control", "no-store");
       response.setHeader("Pragma", "no-cache");
     }
